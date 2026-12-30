@@ -70,8 +70,24 @@ export class GoveePixelZonesPlatform implements DynamicPlatformPlugin {
         this.stateWriteTimer = undefined;
         this.queueStateWrite();
       }
+      this.controller?.stop();
       this.lanClient?.close();
     });
+  }
+
+  /**
+   * HomeKit gives a write 9 seconds. Report a failure that shows up sooner; past
+   * that, let the controller finish (or keep trying) on its own.
+   */
+  private async withinHomeKitTime(work: Promise<unknown>): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const limit = new Promise<void>(resolve => { timer = setTimeout(resolve, 8000); });
+    work.catch(() => { /* Reported by onDelivery when it fails after the limit. */ });
+    try {
+      await Promise.race([work, limit]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   configureAccessory(accessory: PlatformAccessory): void {
@@ -98,9 +114,10 @@ export class GoveePixelZonesPlatform implements DynamicPlatformPlugin {
       lastAddress = address;
       return address;
     }, deviceIp) : undefined;
-    this.lanClient = new GoveeLanClient(resolver ? () => resolver.resolve() : deviceIp!, undefined, {
+    this.lanClient = new GoveeLanClient(resolver ?? deviceIp!, undefined, {
       onConfirmed: (on, elapsedMs, sends) => this.log.info(
         'Controller confirmed power %s after %d ms (%d %s).', on ? 'on' : 'off', elapsedMs, sends, sends === 1 ? 'send' : 'sends'),
+      onMismatch: (wanted, reported) => this.log.warn('Controller reports brightness %s after being set to %d.', reported, wanted),
     });
     this.controller = new PixelController(
       this.catalog,
@@ -117,9 +134,23 @@ export class GoveePixelZonesPlatform implements DynamicPlatformPlugin {
       this.updateCharacteristics(state);
       this.scheduleStateWrite();
     });
+    this.controller.onDelivery = event => {
+      const what = event.command.snapshot ?? 'The zone change';
+      if (!event.error) {
+        const late = Math.round((Date.now() - event.command.since) / 1000);
+        this.log.info('%s reached the controller on try %d, %d s late.', what, event.tries, late);
+        if (event.command.snapshot) this.logActivation(event.command.snapshot, event.loaded);
+      } else if (event.tries === 1) {
+        this.log.warn('%s did not reach the controller; trying again until it does. %s', what, String(event.error));
+      }
+    };
     this.updateCharacteristics(this.controller.state);
     this.scheduleStateWrite();
-    if (resolver) void resolver.resolve().catch(error => this.log.warn('Initial LAN discovery failed: %s', String(error)));
+    const resumed = this.controller.resume(initialState?.pending);
+    if (resumed) {
+      this.log.info('Resuming %s, undelivered when the plugin stopped.', initialState!.pending!.snapshot ?? 'a zone change');
+      resumed.catch(() => { /* Reported by onDelivery. */ });
+    } else if (resolver) void resolver.resolve().catch(error => this.log.warn('Initial LAN discovery failed: %s', String(error)));
     this.log.info(
       'Ready for %s at %s with %d pucks, %d zones, and %d snapshots.',
       this.catalog.sku,
@@ -170,19 +201,23 @@ export class GoveePixelZonesPlatform implements DynamicPlatformPlugin {
       .onGet(() => this.controller!.state.activeSnapshot === name)
       .onSet(async value => {
         if (Boolean(value)) {
-          const loaded = await this.controller!.activateSnapshot(name);
-          const snapshot = this.catalog!.snapshots.find(candidate => candidate.name === name);
-          if (snapshot?.kelvin !== undefined) {
-            this.log.info('Activated snapshot %s: %dK white LEDs at %d%%.', name, snapshot.kelvin, snapshot.brightness);
-          } else if (loaded === undefined) {
-            this.log.info('Activated snapshot %s by fading brightness only.', name);
-          } else if (loaded === name) {
-            this.log.info('Activated snapshot %s.', name);
-          } else {
-            this.log.info('Activated snapshot %s: loaded the %s frame, then dimmed.', name, loaded);
-          }
+          await this.withinHomeKitTime(this.controller!.activateSnapshot(name)
+            .then(loaded => this.logActivation(name, loaded)));
         }
       });
+  }
+
+  private logActivation(name: string, loaded?: string): void {
+    const snapshot = this.catalog!.snapshots.find(candidate => candidate.name === name);
+    if (snapshot?.kelvin !== undefined) {
+      this.log.info('Activated snapshot %s: %dK white LEDs at %d%%.', name, snapshot.kelvin, snapshot.brightness);
+    } else if (loaded === undefined) {
+      this.log.info('Activated snapshot %s by fading brightness only.', name);
+    } else if (loaded === name) {
+      this.log.info('Activated snapshot %s.', name);
+    } else {
+      this.log.info('Activated snapshot %s: loaded the %s frame, then dimmed.', name, loaded);
+    }
   }
 
   private configureZone(accessory: PlatformAccessory, name: string): void {
@@ -191,16 +226,16 @@ export class GoveePixelZonesPlatform implements DynamicPlatformPlugin {
     const state = () => this.controller!.state.zones.get(name)!;
     service.getCharacteristic(this.Characteristic.On)
       .onGet(() => state().on)
-      .onSet(value => this.controller!.updateZone(name, { on: Boolean(value) }));
+      .onSet(value => this.withinHomeKitTime(this.controller!.updateZone(name, { on: Boolean(value) })));
     service.getCharacteristic(this.Characteristic.Brightness)
       .onGet(() => state().brightness)
-      .onSet(value => this.controller!.updateZone(name, { brightness: Number(value), on: Number(value) > 0 }));
+      .onSet(value => this.withinHomeKitTime(this.controller!.updateZone(name, { brightness: Number(value), on: Number(value) > 0 })));
     service.getCharacteristic(this.Characteristic.Hue)
       .onGet(() => state().hue)
-      .onSet(value => this.controller!.updateZone(name, { hue: Number(value), on: true }));
+      .onSet(value => this.withinHomeKitTime(this.controller!.updateZone(name, { hue: Number(value), on: true })));
     service.getCharacteristic(this.Characteristic.Saturation)
       .onGet(() => state().saturation)
-      .onSet(value => this.controller!.updateZone(name, { saturation: Number(value), on: true }));
+      .onSet(value => this.withinHomeKitTime(this.controller!.updateZone(name, { saturation: Number(value), on: true })));
   }
 
   private updateCharacteristics(state: ControllerState): void {

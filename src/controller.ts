@@ -17,7 +17,32 @@ export interface PixelTransport {
   setBrightness(value: number): Promise<void>;
   setPower(on: boolean): Promise<void>;
   setColorTemperature(kelvin: number): Promise<void>;
+  /** Resolves once the controller answers; rejects if it can't be reached. */
+  ready(): Promise<void>;
+  /** Makes sure the end state of a change arrived. */
+  settle(brightness: number, kelvin?: number): Promise<void>;
 }
+
+/** A command the controller has not taken yet: a snapshot, or the zones when unnamed. */
+export interface PendingCommand {
+  snapshot?: string;
+  since: number;
+}
+
+export interface DeliveryEvent {
+  command: PendingCommand;
+  /** Tries so far. */
+  tries: number;
+  /** Set when a try failed; otherwise a retry got through. */
+  error?: unknown;
+  /** What a snapshot activation loaded (see `activateSnapshot`). */
+  loaded?: string;
+}
+
+/** Waits between tries; the last one repeats until the command lands or a newer one replaces it. */
+const RETRY_DELAYS_MS = [5000, 15000, 30000, 60000, 120000];
+/** After a restart, an undelivered command older than this belongs to another part of the day. */
+const RESUME_WITHIN_MS = 12 * 60 * 60 * 1000;
 
 export interface ControllerState {
   power: boolean;
@@ -35,6 +60,7 @@ export interface PersistedControllerState {
   speed?: number;
   background?: RgbColor;
   activationPacket?: string;
+  pending?: PendingCommand;
 }
 
 type StateListener = (state: ControllerState) => void;
@@ -65,6 +91,10 @@ export class PixelController {
   private renderWaiters: Array<{ resolve: () => void; reject: (error: unknown) => void }> = [];
   private pendingRenderBrightness?: number;
   private operation = Promise.resolve();
+  private latestCommand = 0;
+  private pending?: PendingCommand;
+  private retryTimer?: NodeJS.Timeout;
+  onDelivery?: (event: DeliveryEvent) => void;
   private _power = true;
   private _brightness: number;
   private _activeSnapshot?: string;
@@ -78,6 +108,7 @@ export class PixelController {
     private readonly transitionMs = 1500,
     private readonly frameIntervalMs = 200,
     initialState?: PersistedControllerState,
+    private readonly retryDelaysMs: readonly number[] = RETRY_DELAYS_MS,
   ) {
     for (const snapshot of catalog.snapshots) {
       this.snapshots.set(snapshot.name, snapshot);
@@ -113,9 +144,12 @@ export class PixelController {
     const state: PersistedControllerState = {
       schemaVersion: 1,
       power: this._power,
-      brightness: this._brightness,
+      brightness: this.pendingRenderBrightness ?? this._brightness,
       activeSnapshot: this._activeSnapshot,
     };
+    if (this.pending) {
+      state.pending = { ...this.pending };
+    }
     if (!this._activeSnapshot) {
       state.pixels = this.pixels.map(color => ({ ...color }));
       state.speed = this.speed;
@@ -136,11 +170,14 @@ export class PixelController {
    */
   async activateSnapshot(name: string): Promise<string | undefined> {
     const snapshot = this.requireSnapshot(name);
-    return this.serial(async () => {
+    return this.command(async () => {
       const nextPixels = frameToPixels(snapshot.frame, this.catalog.pixelCount);
+      await this.transport.ready();
       await this.ensurePoweredForTransition();
       if (snapshot.kelvin !== undefined) {
         await this.showWhite(snapshot.kelvin, snapshot.brightness);
+        await this.transport.settle(snapshot.brightness, snapshot.kelvin);
+        this.pendingRenderBrightness = undefined;
         this.pixels = nextPixels;
         // The white LEDs have no RGB equivalent; the snapshot's own frame is the
         // closest start for the next crossfade back to a frame look.
@@ -193,6 +230,8 @@ export class PixelController {
           finalPackets: snapshot.packets,
         });
       }
+      await this.transport.settle(snapshot.brightness);
+      this.pendingRenderBrightness = undefined;
       this.pixels = nextPixels;
       this.speed = loaded.frame.speed;
       this.background = { ...loaded.frame.background };
@@ -203,7 +242,7 @@ export class PixelController {
       this.refreshZoneStates();
       this.emit();
       return samePixelLayout ? undefined : loaded.name;
-    });
+    }, snapshot.name);
   }
 
   async setPower(on: boolean): Promise<void> {
@@ -285,10 +324,16 @@ export class PixelController {
       this.renderTimer = undefined;
       const waiters = this.renderWaiters;
       this.renderWaiters = [];
-      this.serial(async () => {
+      this.command(async () => {
+        await this.transport.ready();
+        const allOff = [...this.zoneStates.values()].every(state => !state.on);
+        if (allOff && !this._power) {
+          // Already dark: don't wake the lights just to fade them out again.
+          await this.transport.setPower(false);
+          return;
+        }
         const target = this.pixels.map(color => ({ ...color }));
         const targetBrightness = this.pendingRenderBrightness ?? this._brightness;
-        this.pendingRenderBrightness = undefined;
         await this.ensurePoweredForTransition();
         await this.transitionPixels(target, {
           brightness: targetBrightness,
@@ -296,6 +341,7 @@ export class PixelController {
           background: this.background,
           activationPacket: this.activationPacket,
         });
+        this.pendingRenderBrightness = undefined;
         this.refreshZoneStates();
         let powerError: unknown;
         if ([...this.zoneStates.values()].every(state => !state.on)) {
@@ -306,6 +352,8 @@ export class PixelController {
           }
           // Even unconfirmed, so the next wake sends an explicit power on.
           this._power = false;
+        } else {
+          await this.transport.settle(targetBrightness);
         }
         this.emit();
         if (powerError) {
@@ -317,6 +365,59 @@ export class PixelController {
       );
     }, this.debounceMs);
     return promise;
+  }
+
+  /** Tries again a recent command that was still undelivered when the plugin stopped. */
+  resume(pending: PendingCommand | undefined, now = Date.now()): Promise<unknown> | undefined {
+    if (!pending || now - pending.since > RESUME_WITHIN_MS) {
+      return undefined;
+    }
+    return pending.snapshot === undefined ? this.scheduleRender() : this.activateSnapshot(pending.snapshot);
+  }
+
+  /** Stops trying; for shutdown. */
+  stop(): void {
+    this.latestCommand += 1;
+    clearTimeout(this.retryTimer);
+  }
+
+  /**
+   * Runs an operation, and if the controller doesn't take it, keeps trying until
+   * it does or a newer command replaces it. The caller hears about the first try.
+   */
+  private async command<T extends string | undefined | void>(operation: () => Promise<T>, snapshot?: string): Promise<T> {
+    this.latestCommand += 1;
+    const id = this.latestCommand;
+    const command: PendingCommand = { snapshot, since: Date.now() };
+    clearTimeout(this.retryTimer);
+    this.pending = command;
+    this.emit();
+    const attempt = async (tries: number): Promise<T> => {
+      try {
+        const loaded = await this.serial(async () => {
+          // A retry may have been overtaken while it waited its turn.
+          return tries > 1 && id !== this.latestCommand ? undefined as T : operation();
+        });
+        if (id === this.latestCommand) {
+          this.pending = undefined;
+          this.emit();
+          if (tries > 1) {
+            this.onDelivery?.({ command, tries, loaded: loaded ?? undefined });
+          }
+        }
+        return loaded;
+      } catch (error) {
+        if (id === this.latestCommand) {
+          this.onDelivery?.({ command, tries, error });
+          const delay = this.retryDelaysMs[Math.min(tries, this.retryDelaysMs.length) - 1];
+          this.retryTimer = setTimeout(() => void attempt(tries + 1).catch(() => {}), delay);
+          // HomeKit should show what the lights do, not what was asked.
+          this.emit();
+        }
+        throw error;
+      }
+    };
+    return attempt(1);
   }
 
   private serial<T>(operation: () => Promise<T>): Promise<T> {
@@ -372,8 +473,8 @@ export class PixelController {
     // Preload minimum brightness while the controller is still off, then
     // switch it on and perform the visible ramp from that near-dark state.
     await this.transport.setBrightness(1);
-    this._brightness = 1;
     await this.transport.setPower(true);
+    this._brightness = 1;
     this._power = true;
     this.refreshZoneStates();
     this.emit();

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.1 - 2026-12-30
+
+- Keep trying a snapshot or zone change the controller missed (after 5, 15, 30 and 60 s, then every 2 minutes) until it
+  lands or a newer change replaces it. An undelivered change survives a plugin restart for 12 hours.
+- Keep the controller's address once found, and search again only when it stops answering. The address used to expire
+  after 10 seconds, so nearly every change began with a search, and one failed search dropped the change.
+- Repeat the search request every 500 ms instead of sending it once.
+- Check that a change arrived: resend the final brightness (and `colorwc`) until `devStatus` shows it.
+- Turning zones off when the lights are already off no longer wakes them first.
+- Return to HomeKit within 8 seconds and finish in the background.
+
 ## 0.3.0 - 2026-10-30
 
 - New `whiteSnapshots` setting: show a snapshot with the controller's own white LEDs (LAN `colorwc`, e.g. 2700K)

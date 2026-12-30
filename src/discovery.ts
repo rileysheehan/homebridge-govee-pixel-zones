@@ -79,7 +79,6 @@ export function discoverAddress(identity: string, sku: string, hint?: string): P
         if (finished) return;
         const packet = Buffer.from(JSON.stringify({ msg: { cmd: 'scan', data: { account_topic: 'reserve' } } }));
         const send = (address: string) => socket.send(packet, 4001, address, () => {});
-        if (hint && isIPv4(hint)) send(hint);
         const hosts: string[] = [];
         for (const host of subnetHosts(iface.address, iface.netmask)) {
           if (scanned.size < 1024 && !scanned.has(host)) {
@@ -88,10 +87,15 @@ export function discoverAddress(identity: string, sku: string, hint?: string): P
           }
         }
         try { socket.addMembership('239.255.255.250', iface.address); } catch { /* Membership may already exist. */ }
-        try {
-          socket.setMulticastInterface(iface.address);
+        try { socket.setMulticastInterface(iface.address); } catch { /* Try remaining interfaces. */ }
+        // One lost packet on a weak Wi-Fi link must not cost the whole search, so
+        // keep asking the last known address and the multicast group.
+        const ask = () => {
+          if (hint && isIPv4(hint)) send(hint);
           send('239.255.255.250');
-        } catch { /* Try remaining interfaces. */ }
+        };
+        ask();
+        timers.push(setInterval(ask, 500));
         // Some Wi-Fi networks suppress multicast; use only the Govee scan command,
         // paced and capped at 1024 addresses, never a generic port scan.
         timers.push(setTimeout(() => {
@@ -108,24 +112,32 @@ export function discoverAddress(identity: string, sku: string, hint?: string): P
   });
 }
 
+/**
+ * Finds the controller once and keeps that address until `forget`. The address is
+ * only ever one that answered with the configured identity.
+ */
 export class IdentityResolver {
   private address?: string;
-  private expires = 0;
+  private verified = false;
   private pending?: Promise<string>;
   private readonly discover: (hint?: string) => Promise<string>;
-  private readonly now: () => number;
 
-  constructor(discover: (hint?: string) => Promise<string>, hint?: string, now: () => number = Date.now) { this.address = hint; this.discover = discover; this.now = now; }
+  constructor(discover: (hint?: string) => Promise<string>, hint?: string) { this.address = hint; this.discover = discover; }
 
   resolve(): Promise<string> {
-    if (this.address && this.now() < this.expires) return Promise.resolve(this.address);
+    if (this.address && this.verified) return Promise.resolve(this.address);
     if (!this.pending) {
       this.pending = this.discover(this.address).then(address => {
         this.address = address;
-        this.expires = this.now() + 10000;
+        this.verified = true;
         return address;
       }).finally(() => { this.pending = undefined; });
     }
     return this.pending;
+  }
+
+  /** The controller went quiet: search again next time, starting at this address. */
+  forget(): void {
+    this.verified = false;
   }
 }
