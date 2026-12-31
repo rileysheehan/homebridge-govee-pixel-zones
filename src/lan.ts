@@ -37,6 +37,16 @@ export function powerMessage(on: boolean): GoveeLanMessage {
   return { msg: { cmd: 'turn', data: { value: on ? 1 : 0 } } };
 }
 
+export interface ControllerStatus {
+  power: boolean;
+  brightness?: number;
+}
+
+export interface AddressSource {
+  resolve(): Promise<string>;
+  forget(): void;
+}
+
 export interface PowerConfirmOptions {
   /** How long to wait for devStatus to report the commanded power state. */
   confirmMs?: number;
@@ -46,21 +56,29 @@ export interface PowerConfirmOptions {
   pollMs?: number;
   /** Called once the controller reports the commanded state. */
   onConfirmed?: (on: boolean, elapsedMs: number, sends: number) => void;
+  /** How long `settle` waits for devStatus to report the commanded brightness. */
+  settleMs?: number;
+  /** Called when the controller answers but keeps reporting another brightness. */
+  onMismatch?: (wanted: number, reported?: number) => void;
 }
 
 export class GoveeLanClient {
   private readonly socket: Socket;
 
   constructor(
-    private readonly address: string | (() => Promise<string>),
+    private readonly address: string | AddressSource,
     socket?: Socket,
     private readonly power: PowerConfirmOptions = {},
   ) {
     this.socket = socket ?? createSocket('udp4');
   }
 
+  private async locate(): Promise<string> {
+    return typeof this.address === 'string' ? this.address : this.address.resolve();
+  }
+
   async send(message: GoveeLanMessage): Promise<void> {
-    const address = typeof this.address === 'string' ? this.address : await this.address();
+    const address = await this.locate();
     const payload = Buffer.from(JSON.stringify(message));
     await new Promise<void>((resolve, reject) => {
       this.socket.send(payload, GOVEE_CONTROL_PORT, address, error => {
@@ -86,11 +104,57 @@ export class GoveeLanClient {
   }
 
   async readPower(): Promise<boolean> {
-    const address = typeof this.address === 'string' ? this.address : await this.address();
+    return (await this.readStatus()).power;
+  }
+
+  /** Resolves once the controller answers; rejects if it can't be reached. */
+  async ready(): Promise<void> {
+    await this.locate();
+    for (let tries = 0; tries < 3; tries += 1) {
+      try {
+        await this.readStatus();
+        return;
+      } catch { /* Ask again: single packets do get lost. */ }
+    }
+    if (typeof this.address === 'string') {
+      throw new Error(`Govee controller at ${this.address} is not answering`);
+    }
+    // It may have moved to another address.
+    this.address.forget();
+    await this.locate();
+  }
+
+  /**
+   * LAN commands are never acknowledged, so the last ones of a fade can be lost.
+   * Repeat the final state until devStatus shows it.
+   */
+  async settle(brightness: number, kelvin?: number): Promise<void> {
+    const { settleMs = 10000, pollMs = 500 } = this.power;
+    const started = Date.now();
+    let status: ControllerStatus | undefined;
+    let sends = 0;
+    do {
+      await this.setBrightness(brightness);
+      if (kelvin !== undefined) await this.setColorTemperature(kelvin);
+      if (status?.power === false) await this.send(powerMessage(true));
+      sends += 1;
+      await new Promise(resolve => setTimeout(resolve, sends === 1 ? Math.min(150, pollMs) : pollMs));
+      status = await this.readStatus().catch(() => undefined);
+      // devStatus can't tell white LEDs from a frame, so send `colorwc` at least twice.
+      if (status?.power && status.brightness === brightness && (kelvin === undefined || sends >= 2)) return;
+    } while (Date.now() - started < settleMs);
+    if (!status) throw new Error('Govee controller stopped answering during the change');
+    if (!status.power) throw new Error('Govee controller reports it is off');
+    // It is listening, so another round would change nothing.
+    this.power.onMismatch?.(brightness, status.brightness);
+  }
+
+  async readStatus(): Promise<ControllerStatus> {
+    const address = await this.locate();
     return new Promise((resolve, reject) => {
       const sockets: Socket[] = [];
       let done = false;
-      const finish = (error?: Error, power?: boolean) => {
+      const finish = (error?: Error, status?: ControllerStatus) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
@@ -98,9 +162,9 @@ export class GoveeLanClient {
           try { socket.close(); } catch { /* unbound */ }
         }
         if (error) reject(error);
-        else resolve(power!);
+        else resolve(status!);
       };
-      const timer = setTimeout(() => finish(new Error('Govee power readback timed out')), 900);
+      const timer = setTimeout(() => finish(new Error('Govee status readback timed out')), 900);
       for (const iface of Object.values(networkInterfaces()).flat()) {
         if (!iface || iface.internal || iface.family !== 'IPv4') continue;
         const receiver = createSocket({ type: 'udp4', reuseAddr: true });
@@ -111,7 +175,7 @@ export class GoveeLanClient {
           try {
             const message = JSON.parse(packet.toString()).msg;
             if (message?.cmd === 'devStatus' && [0, 1].includes(message.data?.onOff)) {
-              finish(undefined, message.data.onOff === 1);
+              finish(undefined, { power: message.data.onOff === 1, brightness: message.data.brightness });
             }
           } catch { /* Ignore unrelated or malformed responses. */ }
         });

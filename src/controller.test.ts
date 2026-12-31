@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import type { SnapshotCatalog } from './catalog.js';
-import { PixelController, type PixelTransport } from './controller.js';
+import { PixelController, type DeliveryEvent, type PixelTransport } from './controller.js';
 import { encodeFingerSketch } from './protocol/finger-sketch.js';
 import { encodeBase64, packet } from './protocol/packet.js';
 
@@ -12,6 +12,29 @@ class FakeTransport implements PixelTransport {
   async setBrightness(value: number) { this.calls.push({ type: 'brightness', value }); }
   async setPower(value: boolean) { this.calls.push({ type: 'power', value }); }
   async setColorTemperature(value: number) { this.calls.push({ type: 'kelvin', value }); }
+  async ready() {}
+  async settle(_brightness: number, _kelvin?: number) {}
+}
+
+/** Unreachable for the first `outages` tries. */
+class FlakyTransport extends FakeTransport {
+  tries = 0;
+  constructor(public outages: number) { super(); }
+  override async ready() {
+    this.tries += 1;
+    if (this.tries <= this.outages) throw new Error('no answer');
+  }
+}
+
+function deliveries(controller: PixelController) {
+  const events: DeliveryEvent[] = [];
+  let landed!: () => void;
+  const done = new Promise<void>(resolve => { landed = resolve; });
+  controller.onDelivery = event => {
+    events.push(event);
+    if (!event.error) landed();
+  };
+  return { events, done };
 }
 
 function snapshot(name: string, brightness: number, color: { red: number; green: number; blue: number }, speed = 1) {
@@ -213,6 +236,7 @@ test('an unconfirmed power off still makes the next wake send an explicit power 
     controller.updateZone('Left', { on: false }),
     controller.updateZone('Right', { on: false }),
   ]);
+  controller.stop();
   assert.ok(results.every(result => result.status === 'rejected'));
   assert.equal(controller.state.power, false);
   assert.equal(controller.persistedState.power, false);
@@ -420,4 +444,97 @@ test('a zone edit while white sends a frame and leaves the white LEDs', async ()
   // Back to the white look: colorwc again, nothing else is assumed.
   await controller.activateSnapshot('Late Night');
   assert.deepEqual(transport.calls.at(-1), { type: 'kelvin', value: 2700 });
+});
+
+test('keeps trying a snapshot the controller missed, and tells the caller about the first try', async () => {
+  const transport = new FlakyTransport(3);
+  const controller = new PixelController(catalog, [], transport, 'Default', 0, 0, 200, undefined, [1]);
+  const { events, done } = deliveries(controller);
+  await assert.rejects(controller.activateSnapshot('Christmas'), /no answer/);
+  assert.equal(controller.state.activeSnapshot, 'Default');
+  assert.equal(transport.calls.length, 0);
+  assert.equal(controller.persistedState.pending?.snapshot, 'Christmas');
+  await done;
+  assert.equal(controller.state.activeSnapshot, 'Christmas');
+  assert.equal(controller.persistedState.pending, undefined);
+  assert.deepEqual(events.map(event => [event.tries, Boolean(event.error)]), [[1, true], [2, true], [3, true], [4, false]]);
+  assert.equal(events.at(-1)?.loaded, 'Christmas');
+});
+
+test('tries again when the controller goes silent during the change', async () => {
+  class LostEnd extends FakeTransport {
+    settles = 0;
+    override async settle() {
+      this.settles += 1;
+      if (this.settles === 1) throw new Error('stopped answering');
+    }
+  }
+  const transport = new LostEnd();
+  const controller = new PixelController(catalog, [], transport, 'Default', 0, 0, 200, undefined, [1]);
+  const { done } = deliveries(controller);
+  await assert.rejects(controller.activateSnapshot('Christmas'), /stopped answering/);
+  await done;
+  const frames = transport.calls.filter(call => call.type === 'packets');
+  assert.equal(frames.length, 2);
+  assert.deepEqual(frames.at(-1)?.value, catalog.snapshots[1].packets);
+  assert.equal(controller.state.activeSnapshot, 'Christmas');
+});
+
+test('a newer command replaces one that is still being retried', async () => {
+  const transport = new FlakyTransport(1);
+  const controller = new PixelController(lateNightCatalog, [], transport, 'Default', 0, 0, 200, undefined, [20]);
+  const { events } = deliveries(controller);
+  await assert.rejects(controller.activateSnapshot('Default'), /no answer/);
+  await controller.activateSnapshot('Late Night');
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(transport.tries, 2);
+  assert.equal(events.length, 1);
+  assert.equal(controller.state.activeSnapshot, 'Late Night');
+});
+
+test('a missed sunrise off still fades and powers off once the controller is back', async () => {
+  const transport = new FlakyTransport(1);
+  const controller = new PixelController(catalog, [
+    { name: 'All', pixels: [0, 1, 2, 3] },
+  ], transport, 'Default', 0, 0, 200, undefined, [1]);
+  const { done } = deliveries(controller);
+  await assert.rejects(controller.updateZone('All', { on: false }), /no answer/);
+  await done;
+  assert.deepEqual(transport.calls.map(call => call.type), ['brightness', 'packets', 'power']);
+  assert.equal(transport.calls.at(-1)?.value, false);
+  assert.equal(controller.state.power, false);
+});
+
+test('an off that was not confirmed is repeated without waking the lights', async () => {
+  class SlowOff extends FakeTransport {
+    offs = 0;
+    override async setPower(value: boolean) {
+      await super.setPower(value);
+      this.offs += 1;
+      if (this.offs === 1) throw new Error('not confirmed');
+    }
+  }
+  const transport = new SlowOff();
+  const controller = new PixelController(catalog, [
+    { name: 'All', pixels: [0, 1, 2, 3] },
+  ], transport, 'Default', 0, 0, 200, undefined, [1]);
+  const { done } = deliveries(controller);
+  await assert.rejects(controller.updateZone('All', { on: false }), /not confirmed/);
+  transport.calls.length = 0;
+  await done;
+  assert.deepEqual(transport.calls, [{ type: 'power', value: false }]);
+});
+
+test('resumes a recent undelivered command after a restart, but not an old one', async () => {
+  const transport = new FlakyTransport(1);
+  const before = new PixelController(catalog, [{ name: 'All', pixels: [0, 1, 2, 3] }], transport, 'Default', 0, 0);
+  await assert.rejects(before.updateZone('All', { on: false }), /no answer/);
+  before.stop();
+  const saved = JSON.parse(JSON.stringify(before.persistedState));
+  const after = new PixelController(catalog, [{ name: 'All', pixels: [0, 1, 2, 3] }], transport, 'Default', 0, 0, 200, saved);
+  assert.equal(after.resume({ ...saved.pending, since: Date.now() - 13 * 3600 * 1000 }), undefined);
+  assert.equal(transport.calls.length, 0);
+  await after.resume(saved.pending);
+  assert.deepEqual(transport.calls.at(-1), { type: 'power', value: false });
+  assert.equal(after.persistedState.pending, undefined);
 });

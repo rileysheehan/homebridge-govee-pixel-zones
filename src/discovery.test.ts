@@ -32,34 +32,32 @@ test('discovery selects only matching model and identity and uses packet source'
   assert.equal(discoveryAddress(Buffer.from('bad json'), '192.0.2.2', 'AABBCCDDEEFF', 'H706A'), undefined);
 });
 
-test('resolver validates hints, shares requests, caches, and follows IP changes', async () => {
-  let now = 0;
+test('resolver validates hints, shares requests, keeps the address, and follows IP changes', async () => {
   let calls = 0;
   const resolver = new IdentityResolver(async (hint) => {
     calls++;
     assert.equal(hint, calls === 1 ? '192.0.2.1' : '192.0.2.2');
     return calls === 1 ? '192.0.2.2' : '192.0.2.3';
-  }, '192.0.2.1', () => now);
+  }, '192.0.2.1');
   assert.deepEqual(await Promise.all([resolver.resolve(), resolver.resolve()]), ['192.0.2.2', '192.0.2.2']);
   assert.equal(calls, 1);
   await resolver.resolve();
   assert.equal(calls, 1);
-  now = 10000;
+  resolver.forget();
   assert.equal(await resolver.resolve(), '192.0.2.3');
   assert.equal(calls, 2);
 });
 
 test('failed discovery never falls back to an unverified hint and can recover', async () => {
   let fail = true;
-  let now = 0;
   const resolver = new IdentityResolver(async () => {
     if (fail) throw new Error('offline');
     return '192.0.2.2';
-  }, '192.0.2.1', () => now);
+  }, '192.0.2.1');
   await assert.rejects(resolver.resolve(), /offline/);
   fail = false;
   assert.equal(await resolver.resolve(), '192.0.2.2');
-  now = 10001;
+  resolver.forget();
   fail = true;
   await assert.rejects(resolver.resolve(), /offline/);
 });
